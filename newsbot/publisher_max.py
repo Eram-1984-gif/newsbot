@@ -9,7 +9,6 @@ import time
 
 import httpx
 
-from .llm import _ssl_context
 
 log = logging.getLogger("max")
 API_URL = os.environ.get("MAX_API_URL", "https://platform-api.max.ru")
@@ -27,8 +26,7 @@ class Max:
         self.enabled = bool(self.token and self.chat_id)
         if not self.enabled:
             return
-        ctx = _ssl_context()
-        self.http = httpx.Client(base_url=API_URL, timeout=30, verify=ctx if ctx else True,
+        self.http = httpx.Client(base_url=API_URL, timeout=30,
                                  headers={"Authorization": self.token})
 
     def _send(self, body: dict):

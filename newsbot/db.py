@@ -21,6 +21,11 @@ class DB:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(items)")}
         if "image" not in cols:  # обновление старой базы
             self.conn.execute("ALTER TABLE items ADD COLUMN image TEXT")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_status_published ON items(status, published DESC)")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_published_at ON items(published_at)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_items_created ON items(created)")
         self.conn.commit()
 
     def exists(self, item_id: str) -> bool:
@@ -51,8 +56,9 @@ class DB:
             (since,))]
 
     def published_count_since(self, ts: float) -> int:
-        return self.conn.execute(
-            "SELECT COUNT(*) FROM items WHERE status='published' AND published_at>?", (ts,)).fetchone()[0]
+        r = self.conn.execute(
+            "SELECT COUNT(*) FROM items WHERE status='published' AND published_at>?", (ts,)).fetchone()
+        return r[0]
 
     def last_published_at(self) -> float:
         r = self.conn.execute("SELECT MAX(published_at) FROM items WHERE status='published'").fetchone()[0]
@@ -79,3 +85,8 @@ class DB:
     def cleanup(self, days: int = 30):
         self.conn.execute("DELETE FROM items WHERE created<?", (time.time() - days * 86400,))
         self.conn.commit()
+        # DELETE не уменьшает файл SQLite. Достаточно редкой профилактики, а не VACUUM каждый цикл.
+        last_vacuum = float(self.kv_get("last_vacuum") or 0)
+        if time.time() - last_vacuum > 7 * 86400:
+            self.conn.execute("VACUUM")
+            self.kv_set("last_vacuum", str(time.time()))
