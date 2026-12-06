@@ -203,7 +203,7 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
                 mx.publish(post, image=image)
                 log.info("Продублировано в MAX")
             except Exception as e:  # noqa: BLE001
-                log.warning("MAX: не удалось опубликовать «{it['title']}»: {e}")
+                log.warning("MAX: не удалось опубликовать: %s", e)
                 tg.alert(f"MAX: не удалось опубликовать «{it['title']}»: {e}")
         recent.insert(0, it["title"])
         posted += 1
