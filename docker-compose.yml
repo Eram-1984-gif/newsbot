@@ -3,6 +3,11 @@ services:
     build: .
     env_file: .env
     volumes:
-      - ./data:/app/data
+      - newsbot-data:/app/data
       - ./config.yaml:/app/config.yaml:ro
     restart: always
+    init: true
+    stop_grace_period: 30s
+
+volumes:
+  newsbot-data:
