@@ -25,9 +25,11 @@ def _ssl_context():
         else:
             ctx.load_verify_locations(cadata=data)  # формат DER
         return ctx
-    except FileNotFoundError:
-        log.warning("Сертификат Минцифры не найден (%s) — проверка TLS для GigaChat отключена", CA_FILE)
-        return False
+    except (OSError, ssl.SSLError) as exc:
+        raise RuntimeError(
+            f"Не удалось загрузить сертификат Минцифры ({CA_FILE}). "
+            "Проверка TLS не отключается: скачайте сертификат и повторите запуск."
+        ) from exc
 
 
 class ModelRefused(Exception):

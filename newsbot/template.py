@@ -1,6 +1,6 @@
 """Публикация без ИИ: когда GigaChat отказывается работать с темой (СВО, острая политика).
 
-Пост собирается из материалов самого источника: заголовок + 1–2 первых предложения + ссылка.
+Пост собирается из материалов самого источника: заголовок + фактическая выдержка + ссылка.
 Оценка важности — по ключевым словам рубрик, повторы отсекаются по похожести заголовков.
 """
 import html
@@ -58,8 +58,8 @@ def is_repeat(title: str, recent: list[str], threshold: float = 0.6) -> bool:
     return False
 
 
-def lead(text: str, limit: int = 380) -> str:
-    """Первые 1–2 предложения статьи, не длиннее limit символов."""
+def lead(text: str, limit: int = 380, min_length: int = 150) -> str:
+    """Начало статьи: несколько полных предложений в пределах limit символов."""
     text = re.sub(r"\s+", " ", text or "").strip()
     sentences = re.split(r"(?<=[.!?])\s+", text)
     out = ""
@@ -67,22 +67,30 @@ def lead(text: str, limit: int = 380) -> str:
         if len(out) + len(s) > limit:
             break
         out = f"{out} {s}".strip()
-        if len(out) > 150:
+        if len(out) >= min_length:
             break
-    return out or text[:limit].rsplit(" ", 1)[0] + "…"
+    if out:
+        return out
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].strip() + "…"
 
 
-def build_post(item: dict, article_text: str, signature: str = "") -> str:
+def build_post(item: dict, article_text: str, signature: str = "", content: dict | None = None) -> str:
     title, outlet = clean_title(item["title"])
     tag, emoji = rubric(title) or ("", "📰")
     outlet = outlet or urlsplit(item["url"]).netloc.replace("www.", "")
-    body = lead(article_text)
+    content = content or {}
+    detailed = content.get("detail_level", "detailed") == "detailed"
+    maximum = int(content.get("max_chars", 3500))
+    body_limit = min(2200, max(380, maximum - 900)) if detailed else 380
+    body = lead(article_text, limit=body_limit, min_length=900 if detailed else 150)
     if body and clean_title(body)[0].lower().startswith(title.lower()[:40]):
         body = ""  # анонс повторяет заголовок — не дублируем
     e = html.escape
     parts = [f"<b>{emoji} {e(title)}</b>"]
     if body:
-        parts.append(e(body))
+        parts.append(f"<b>Подробности</b>\n{e(body)}" if detailed else e(body))
     parts.append(f'<a href="{e(item["url"], quote=True)}">Источник: {e(outlet)}</a>' + (f"\n{tag}" if tag else ""))
     if signature:
         parts.append(e(signature))

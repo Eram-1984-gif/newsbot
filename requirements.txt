@@ -1,5 +1,5 @@
-httpx>=0.27
-feedparser>=6.0
-trafilatura>=1.12
-PyYAML>=6.0
-python-dotenv>=1.0
+httpx==0.29.0
+feedparser==6.0.14
+trafilatura==2.4.0
+PyYAML==6.0.4
+python-dotenv==1.2.4

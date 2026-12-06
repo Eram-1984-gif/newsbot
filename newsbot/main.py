@@ -186,7 +186,8 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
                     db.update(it["id"], status="rejected", reason="модель отказалась писать")
                     continue
         if post is None:  # модель отказалась — публикуем материал источника без ИИ
-            post = template.build_post(it, text, cfg["channel"].get("signature", ""))
+            post = template.build_post(it, text, cfg["channel"].get("signature", ""),
+                                       content=cfg.get("content"))
             log.info("Пост без ИИ (шаблон): %s", it["title"])
         try:
             media = cfg.get("media", {})
@@ -236,6 +237,8 @@ def main():
             log.error("Ошибка цикла: %s\n%s", e, traceback.format_exc())
             if errors_in_row in (1, 3, 10):
                 tg.alert(f"ошибка цикла ({errors_in_row} подряд): {e}")
+            if args.once:
+                raise  # Actions должен увидеть сбой, а не успешное завершение
         if args.once:
             break
         time.sleep(cfg["schedule"]["check_every_minutes"] * 60)
