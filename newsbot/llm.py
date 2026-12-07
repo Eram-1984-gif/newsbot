@@ -68,18 +68,36 @@ class GigaChat:
             "max_tokens": self.max_tokens,
             "temperature": temperature,
         }
+        r = None
+        last_network_error = None
         for attempt in range(5):
-            r = self.http.post(f"{API_URL}/chat/completions", json=payload,
-                               headers={"Authorization": f"Bearer {self._auth()}"})
-            if r.status_code == 401:          # токен истёк — получить новый
-                self._token = None
-                continue
-            if r.status_code in (429, 500, 502, 503):  # у физлиц один поток — ждём и повторяем
-                time.sleep(5 * (attempt + 1))
-                continue
-            r.raise_for_status()
-            choice = r.json()["choices"][0]
-            if choice.get("finish_reason") == "blacklist":
-                raise ModelRefused(choice["message"]["content"][:200])
-            return choice["message"]["content"].strip()
+            try:
+                r = self.http.post(f"{API_URL}/chat/completions", json=payload,
+                                   headers={"Authorization": f"Bearer {self._auth()}"})
+                last_network_error = None
+                if r.status_code == 401:      # токен истёк — получить новый
+                    self._token = None
+                    continue
+                if r.status_code in (429, 500, 502, 503, 504):
+                    # у физлиц один поток; временный отказ сервера тоже можно повторить
+                    if attempt < 4:
+                        time.sleep(5 * (attempt + 1))
+                    continue
+                r.raise_for_status()
+                choice = r.json()["choices"][0]
+                if choice.get("finish_reason") == "blacklist":
+                    raise ModelRefused(choice["message"]["content"][:200])
+                return choice["message"]["content"].strip()
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                # Сервер может разорвать соединение до ответа: это не отказ модели и не ошибка данных.
+                last_network_error = exc
+                if attempt < 4:
+                    delay = 5 * (attempt + 1)
+                    log.warning("GigaChat: сетевой сбой, повтор %d/5 через %d с: %s",
+                                attempt + 2, delay, exc)
+                    time.sleep(delay)
+        if last_network_error is not None:
+            raise RuntimeError(
+                f"GigaChat: сетевая ошибка после 5 попыток: {last_network_error}"
+            ) from last_network_error
         raise RuntimeError(f"GigaChat не ответил: {r.status_code} {r.text[:200]}")
