@@ -1,12 +1,14 @@
 import sys
 import time
+from unittest.mock import Mock
 
+import httpx
 import pytest
 
 import newsbot.main as main_module
 from newsbot.agents import Agents
 from newsbot.db import DB
-from newsbot.llm import _ssl_context
+from newsbot.llm import GigaChat, _ssl_context
 
 
 def test_missing_certificate_fails_closed(monkeypatch, tmp_path):
@@ -57,6 +59,50 @@ def test_network_error_does_not_split_batch_into_many_requests():
     with pytest.raises(RuntimeError, match="network down"):
         agent.analyze(items, [])
     assert agent.llm.calls == 1
+
+
+def bare_gigachat():
+    client = GigaChat.__new__(GigaChat)
+    client.model = "test-model"
+    client.max_tokens = 100
+    client._token = "test-token"
+    client._exp = time.time() + 3600
+    client.http = Mock()
+    return client
+
+
+def successful_chat_response():
+    return httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": "  готово  "}}]},
+        request=httpx.Request("POST", "https://api.giga.chat/v1/chat/completions"),
+    )
+
+
+def test_gigachat_retries_remote_disconnect_and_recovers(monkeypatch):
+    client = bare_gigachat()
+    client.http.post.side_effect = [
+        httpx.RemoteProtocolError("Server disconnected without sending a response"),
+        successful_chat_response(),
+    ]
+    sleeps = []
+    monkeypatch.setattr("newsbot.llm.time.sleep", sleeps.append)
+
+    assert client.chat("system", "user") == "готово"
+    assert client.http.post.call_count == 2
+    assert sleeps == [5]
+
+
+def test_gigachat_stops_after_five_network_errors(monkeypatch):
+    client = bare_gigachat()
+    client.http.post.side_effect = httpx.RemoteProtocolError("server disconnected")
+    sleeps = []
+    monkeypatch.setattr("newsbot.llm.time.sleep", sleeps.append)
+
+    with pytest.raises(RuntimeError, match="сетевая ошибка после 5 попыток"):
+        client.chat("system", "user")
+    assert client.http.post.call_count == 5
+    assert sleeps == [5, 10, 15, 20]
 
 
 def test_db_indexes_and_periodic_vacuum(tmp_path):
