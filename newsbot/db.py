@@ -81,8 +81,14 @@ class DB:
         return [dict(r) for r in self.conn.execute(
             "SELECT * FROM items WHERE created>? ORDER BY published DESC", (since,))]
 
-    def cleanup(self, days: int = 30):
+    def cleanup(self, days: int = 30, max_age_hours: int = 24):
         self.conn.execute("DELETE FROM items WHERE created<?", (time.time() - days * 86400,))
+        # «Одобренные» старше max_age_hours уже не выйдут: публикация отсекает их по возрасту.
+        # Не копим мёртвую очередь, иначе она растёт бесконечно (было ~10 тыс. зависших).
+        self.conn.execute(
+            "UPDATE items SET status='rejected', reason='не дождался публикации' "
+            "WHERE status='approved' AND published<?",
+            (time.time() - max_age_hours * 3600,))
         self.conn.commit()
         # DELETE не уменьшает файл SQLite. Достаточно редкой профилактики, а не VACUUM каждый цикл.
         last_vacuum = float(self.kv_get("last_vacuum") or 0)
