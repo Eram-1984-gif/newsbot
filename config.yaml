@@ -27,8 +27,8 @@ content:
 schedule:
   check_every_minutes: 30
   max_posts_per_day: 16
-  min_minutes_between_posts: 40
-  max_posts_per_run: 2
+  min_minutes_between_posts: 20
+  max_posts_per_run: 4
   quiet_hours: [1, 7]         # с 01:00 до 07:00 не публиковать
   timezone: "Europe/Moscow"
 
