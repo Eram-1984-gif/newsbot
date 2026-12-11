@@ -3,6 +3,8 @@ name: newsbot
 on:
   schedule:
     - cron: "*/30 * * * *"
+  repository_dispatch:
+    types: [poll]
   workflow_dispatch:
 
 permissions:
