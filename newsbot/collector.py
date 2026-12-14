@@ -45,6 +45,44 @@ def _get(url: str, max_seconds: float = 20, max_bytes: int = 5_000_000) -> bytes
 
 BAD_IMG = ("google", "gstatic", ".svg", "logo", "favicon", "pixel", "1x1", "avatar")
 
+# Фразы служебных блоков сайта (согласия, формы входа и регистрации), а не текста статьи.
+# Если trafilatura извлекла их — она промахнулась мимо статьи (короткая новость, мало текста).
+JUNK_MARKERS = (
+    "даю согласие на обработку",
+    "персональных данных в соответствии",
+    "восстановление пароля",
+    "восстановить пароль",
+    "ссылка для восстановления",
+    "загрузите новую фотографию",
+    "форма обратной связи используется",
+    "подтвердите, что вы не робот",
+)
+
+
+def _junk_hits(text: str) -> int:
+    """Сколько РАЗНЫХ служебных фраз встретилось в тексте."""
+    t = (text or "").lower()
+    return sum(1 for m in JUNK_MARKERS if m in t)
+
+
+# Ярлыки интерфейса, которые выкидываем из текста даже поодиночке
+_STRIP_LINES = JUNK_MARKERS + ("краткий пересказ от риа",)
+
+
+def _strip_junk(text: str) -> str:
+    """Выкидывает строки служебных блоков. Текст, почти весь состоящий из мусора, обнуляет."""
+    if not text:
+        return ""
+    if _junk_hits(text) >= 2:
+        return ""
+    keep = []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        low = ln.lower()
+        if ln and not any(m in low for m in _STRIP_LINES):
+            keep.append(ln)
+    return "\n".join(keep)
+
 
 def _good_image(url) -> bool:
     return bool(url) and url.startswith("http") and not any(b in url.lower() for b in BAD_IMG)
@@ -153,8 +191,18 @@ def fetch_article(url: str, fallback: str = "") -> dict:
         if not page:
             return out
         text = trafilatura.extract(page, include_comments=False, include_tables=False)
-        if text and len(text) > 300:
+        if _junk_hits(text) >= 2:
+            # Вместо статьи схватились формы/согласия — повторная попытка в точном режиме
+            alt = trafilatura.extract(page, include_comments=False, include_tables=False,
+                                      favor_precision=True)
+            if _junk_hits(alt) < _junk_hits(text):
+                text = alt
+        text = _strip_junk(text or "")
+        if len(text) > 300:
             out["text"] = text[:8000]
+        elif len(text) > len(out["text"]) + 40:
+            # короткая, но настоящая статья — лучше, чем дубль анонса из RSS
+            out["text"] = text
         img = _og(page, "og:image") or _og(page, "twitter:image")
         if _good_image(img):
             out["image"] = img
