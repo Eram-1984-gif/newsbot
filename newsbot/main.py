@@ -197,7 +197,8 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
         except Exception as e:  # noqa: BLE001
             tg.alert(f"не удалось опубликовать «{it['title']}»: {e}")
             break  # проблема с каналом — не тратим токены, повторим в следующий раз
-        db.update(it["id"], status="published", post=post, published_at=time.time(), message_id=mid)
+        db.update(it["id"], status="published", post=post, published_at=time.time(), message_id=mid,
+                  image=image)
         if mx is not None and mx.enabled:  # дублируем в MAX; сбой там не мешает Telegram
             try:
                 mx.publish(post, image=image)

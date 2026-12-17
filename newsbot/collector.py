@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from urllib.parse import quote_plus, urlsplit, urlunsplit
+from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit
 
 import feedparser
 import httpx
@@ -182,6 +182,53 @@ def _og(html_text: str, prop: str) -> str | None:
     return None
 
 
+_IMG_PROPS = ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src")
+
+
+def _jsonld_image(page: str) -> str | None:
+    """Картинка из JSON-LD разметки: "image": "url", ["url", …] или {"url": …}."""
+    for m in re.finditer(r'"image"\s*:\s*(\[[^\]]*\]|\{[^}]*\}|"[^"]+")', page):
+        val = m.group(1)
+        if val.startswith('"'):
+            return html.unescape(val.strip('"'))
+        m2 = re.search(r'"url"\s*:\s*"([^"]+)"|"([^"]+)"', val)
+        if m2:
+            return html.unescape(m2.group(1) or m2.group(2))
+    return None
+
+
+def _find_image(page: str, base_url: str) -> str | None:
+    """Главное фото статьи: og/twitter-мета, image_src, JSON-LD; относительные адреса доклеиваем."""
+    cands = [_og(page, p) for p in _IMG_PROPS]
+    m = re.search(r'<link[^>]+rel="image_src"[^>]+href="([^"]+)"', page, re.I)
+    if m:
+        cands.append(html.unescape(m.group(1)))
+    cands.append(_jsonld_image(page))
+    for c in cands:
+        if not c:
+            continue
+        full = urljoin(base_url, c)
+        if _good_image(full):
+            return full
+    return None
+
+
+def download_image(url: str, max_bytes: int = 10_000_000) -> bytes | None:
+    """Картинка байтами, чтобы Telegram не качал её сам: часть CDN режет запросы с зарубежных IP."""
+    try:
+        r = httpx.get(url, headers={"User-Agent": UA}, timeout=15, follow_redirects=True)
+        r.raise_for_status()
+        if "image" not in r.headers.get("content-type", ""):
+            return None
+        if len(r.content) > max_bytes:
+            log.info("Картинка больше %d МБ, пропускаю: %s", max_bytes // 1_000_000, url)
+            return None
+        return r.content
+    except Exception as e:  # noqa: BLE001
+        log.info("Не удалось скачать картинку %s: %s", url, e)
+        return None
+
+
 def fetch_article(url: str, fallback: str = "") -> dict:
     """Полный текст статьи + главное фото + видео (если это прямой mp4)."""
     url = resolve_google_news(url)
@@ -203,8 +250,8 @@ def fetch_article(url: str, fallback: str = "") -> dict:
         elif len(text) > len(out["text"]) + 40:
             # короткая, но настоящая статья — лучше, чем дубль анонса из RSS
             out["text"] = text
-        img = _og(page, "og:image") or _og(page, "twitter:image")
-        if _good_image(img):
+        img = _find_image(page, url)
+        if img:
             out["image"] = img
         for prop in ("og:video:secure_url", "og:video:url", "og:video"):
             vid = _og(page, prop)

@@ -6,6 +6,8 @@ import time
 
 import httpx
 
+from .collector import download_image
+
 log = logging.getLogger("publisher")
 API = "https://api.telegram.org/bot{token}/{method}"
 ALLOWED = re.compile(r"</?(b|i|u|s|a|blockquote|code|pre)(\s[^>]*)?>", re.I)
@@ -39,11 +41,27 @@ class Telegram:
             raise RuntimeError(f"Telegram {method}: {data.get('description')}")
         raise RuntimeError(f"Telegram {method}: превышено число попыток")
 
-    def _send_text(self, text: str, preview_url: str | None = None) -> int:
+    def _call_upload(self, method: str, params: dict, field: str, blob: bytes, filename: str):
+        """То же, что _call, но с файлом (multipart): Telegram получает фото, ничего не качая сам."""
+        for attempt in range(4):
+            r = self.http.post(API.format(token=self.token, method=method),
+                               data=params, files={field: (filename, blob, "image/jpeg")})
+            data = r.json()
+            if data.get("ok"):
+                return data["result"]
+            if r.status_code == 429:
+                time.sleep(data.get("parameters", {}).get("retry_after", 5) + 1)
+                continue
+            raise RuntimeError(f"Telegram {method}: {data.get('description')}")
+        raise RuntimeError(f"Telegram {method}: превышено число попыток")
+
+    def _send_text(self, text: str, preview_url: str | None = None, reply_to: int | None = None) -> int:
         params = {"chat_id": self.channel, "text": text, "parse_mode": "HTML"}
         if preview_url:  # большая картинка над текстом через превью ссылки
             params["link_preview_options"] = {"url": preview_url, "prefer_large_media": True,
                                               "show_above_text": True}
+        if reply_to:
+            params["reply_parameters"] = {"message_id": reply_to}
         try:
             return self._call("sendMessage", **params)["message_id"]
         except RuntimeError as e:
@@ -54,21 +72,57 @@ class Telegram:
             params["text"] = _strip_all(text)
             return self._call("sendMessage", **params)["message_id"]
 
+    def _send_photo(self, image: str, caption: str, parse: bool = True) -> int | None:
+        """Фото с подписью. Сначала по ссылке; если Telegram не смог скачать — шлём байтами."""
+        params = {"chat_id": self.channel, "caption": caption[:1024]}
+        if parse:
+            params["parse_mode"] = "HTML"
+        try:
+            return self._call("sendPhoto", photo=image, **params)["message_id"]
+        except RuntimeError as e:
+            if "Forbidden" in str(e) or "chat not found" in str(e):
+                raise
+            log.warning("sendPhoto по ссылке не прошёл (%s), качаю и отправляю байтами", e)
+        blob = download_image(image)
+        if not blob:
+            return None
+        try:
+            return self._call_upload("sendPhoto", params, "photo", blob, "photo.jpg")["message_id"]
+        except RuntimeError as e:
+            if "Forbidden" in str(e) or "chat not found" in str(e):
+                raise
+            log.warning("sendPhoto байтами не прошёл (%s)", e)
+            return None
+
     def publish(self, text: str, image: str | None = None, video: str | None = None) -> int:
         text = _sanitize(text)[:4000]
-        if len(_strip_all(text)) <= 1024:  # лимит подписи к медиа в Telegram
-            for method, field, url in (("sendVideo", "video", video), ("sendPhoto", "photo", image)):
-                if not url:
-                    continue
+        plain = _strip_all(text)
+        if len(plain) <= 1024:  # лимит подписи к медиа в Telegram
+            if video:
                 try:
-                    msg = self._call(method, chat_id=self.channel, caption=text,
-                                     parse_mode="HTML", **{field: url})
+                    msg = self._call("sendVideo", chat_id=self.channel, video=video,
+                                     caption=text, parse_mode="HTML")
                     return msg["message_id"]
                 except RuntimeError as e:
                     if "Forbidden" in str(e) or "chat not found" in str(e):
                         raise
-                    log.warning("%s не прошёл (%s), пробую дальше", method, e)
+                    log.warning("sendVideo не прошёл (%s), пробую дальше", e)
+            if image:
+                mid = self._send_photo(image, text)
+                if mid is not None:
+                    return mid
             return self._send_text(text)
+        # Длинный пост не влезает в подпись к фото: фото с заголовком + полный текст ответом.
+        if image:
+            title = plain.strip().splitlines()[0].strip()[:1024] or "Новость"
+            mid = self._send_photo(image, title, parse=False)
+            if mid is not None:
+                try:
+                    self._send_text(text, reply_to=mid)
+                except RuntimeError as e:
+                    log.warning("Полный текст не ушёл ответом на фото (%s), шлю отдельно", e)
+                    self._send_text(text)
+                return mid
         return self._send_text(text, preview_url=image)
 
     def alert(self, text: str):
