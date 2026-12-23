@@ -13,7 +13,7 @@ import httpx
 import trafilatura
 
 log = logging.getLogger("collector")
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5.0 (KHTML, like Gecko) "
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0 Safari/537.36")  # как обычный браузер: иначе часть сайтов отдаёт пустую страницу
 
 
@@ -60,7 +60,7 @@ JUNK_MARKERS = (
 
 
 def _junk_hits(text: str) -> int:
-    """Сколько РАЗНЫХ служебных фраз встречается в тексте."""
+    """Сколько РАЗНЫХ служебных фраз встретилось в тексте."""
     t = (text or "").lower()
     return sum(1 for m in JUNK_MARKERS if m in t)
 
