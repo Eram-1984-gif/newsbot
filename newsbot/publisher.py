@@ -28,6 +28,7 @@ class Telegram:
         self.channel = os.environ["TELEGRAM_CHANNEL_ID"]
         self.admin = os.environ.get("TELEGRAM_ADMIN_CHAT_ID") or None
         self.http = httpx.Client(timeout=30)
+        self.last_delivery = {"media": "text", "reason": ""}
 
     def _call(self, method: str, **params):
         for attempt in range(4):
@@ -95,6 +96,7 @@ class Telegram:
             return None
 
     def publish(self, text: str, image: str | None = None, video: str | None = None) -> int:
+        self.last_delivery = {"media": "text", "reason": ""}
         text = _sanitize(text)[:4000]
         plain = _strip_all(text)
         if len(plain) <= 1024:  # лимит подписи к медиа в Telegram
@@ -102,6 +104,7 @@ class Telegram:
                 try:
                     msg = self._call("sendVideo", chat_id=self.channel, video=video,
                                      caption=text, parse_mode="HTML")
+                    self.last_delivery = {"media": "video", "reason": ""}
                     return msg["message_id"]
                 except RuntimeError as e:
                     if "Forbidden" in str(e) or "chat not found" in str(e):
@@ -110,20 +113,34 @@ class Telegram:
             if image:
                 mid = self._send_photo(image, text)
                 if mid is not None:
+                    self.last_delivery = {"media": "photo", "reason": ""}
                     return mid
+                self.last_delivery = {
+                    "media": "text_without_photo",
+                    "reason": "Telegram не принял фото ни ссылкой, ни загрузкой байтами",
+                }
+            elif video:
+                self.last_delivery = {"media": "text_without_video",
+                                      "reason": "Telegram не принял видео"}
             return self._send_text(text)
         # Длинный пост не влезает в подпись к фото: фото с заголовком + полный текст ответом.
         if image:
             title = plain.strip().splitlines()[0].strip()[:1024] or "Новость"
             mid = self._send_photo(image, title, parse=False)
             if mid is not None:
+                self.last_delivery = {"media": "photo", "reason": ""}
                 try:
                     self._send_text(text, reply_to=mid)
                 except RuntimeError as e:
                     log.warning("Полный текст не ушёл ответом на фото (%s), шлю отдельно", e)
                     self._send_text(text)
                 return mid
-        return self._send_text(text, preview_url=image)
+            self.last_delivery = {
+                "media": "text_without_photo",
+                "reason": "Telegram не принял фото ни ссылкой, ни загрузкой байтами",
+            }
+        # Если фото уже не отправилось, не маскируем деградацию повторным превью ссылки.
+        return self._send_text(text)
 
     def alert(self, text: str):
         if not self.admin:

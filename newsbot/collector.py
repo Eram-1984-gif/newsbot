@@ -113,16 +113,26 @@ def _feeds(cfg: dict):
         yield url, f"Google News: {q['query']}"
 
 
-def collect(cfg: dict, db) -> int:
+def collect(cfg: dict, db, report: dict | None = None) -> int:
     max_age = cfg["filter"]["max_age_hours"] * 3600
     added = 0
     for feed_url, source in _feeds(cfg):
         t0 = time.monotonic()
+        metric = {"source": source, "status": "success", "entries": 0,
+                  "added": 0, "with_rss_image": 0, "seconds": 0.0}
+        if report is not None:
+            report.setdefault("sources", []).append(metric)
         try:  # жёсткий лимит: зависший сайт не должен останавливать бота
             feed = feedparser.parse(_get(feed_url, max_seconds=20))
         except Exception as e:  # noqa: BLE001
+            metric.update(status="error", error=f"{type(e).__name__}: {e}"[:300],
+                          seconds=round(time.monotonic() - t0, 1))
             log.warning("Лента недоступна, пропускаю: %s (%s)", source, type(e).__name__)
             continue
+        metric["entries"] = len(feed.entries)
+        metric["seconds"] = round(time.monotonic() - t0, 1)
+        if not feed.entries:
+            metric["status"] = "empty"
         log.info("Лента %s: %d записей за %.1f с", source, len(feed.entries), time.monotonic() - t0)
         for e in feed.entries[:40]:
             link = e.get("link")
@@ -136,13 +146,16 @@ def collect(cfg: dict, db) -> int:
             item_id = hashlib.sha1(_norm_url(link).encode()).hexdigest()
             if db.exists(item_id):
                 continue
+            image = _entry_image(e)
             db.add({
                 "id": item_id, "url": link, "title": title,
                 "summary": _clean(e.get("summary", ""))[:600],
                 "source": source, "published": published,
-                "image": _entry_image(e),
+                "image": image,
             })
             added += 1
+            metric["added"] += 1
+            metric["with_rss_image"] += int(bool(image))
     log.info("Собрано новых материалов: %d", added)
     return added
 

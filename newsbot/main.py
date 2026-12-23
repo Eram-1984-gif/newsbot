@@ -1,10 +1,12 @@
 """Оркестратор: Сборщик → Аналитик → Автор → Редактор → Публикатор. Работает без человека."""
 import argparse
+import json
 import logging
 import os
 import time
 import traceback
 from datetime import datetime
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -19,6 +21,47 @@ from .publisher_max import Max
 from . import template, weather
 
 log = logging.getLogger("main")
+
+
+def assess_media(image, video, photos_enabled: bool, delivery: dict):
+    """Возвращает (статус, причину, degraded) по фактически отправленному типу сообщения."""
+    actual = (delivery or {}).get("media", "text")
+    if actual in ("photo", "video"):
+        return actual, "", False
+    if not photos_enabled and not video:
+        return "photos_disabled", "фото отключено в настройках", False
+    reasons = []
+    if image:
+        reasons.append("Telegram отправил текст без запрошенного фото")
+    elif photos_enabled and not video:
+        reasons.append("фото не найдено ни в статье, ни в RSS")
+    if video:
+        reasons.append("Telegram отправил текст без запрошенного видео")
+    return actual or "text", "; ".join(reasons), bool(reasons)
+
+
+def finish_cycle_report(db: DB, report: dict):
+    """Сохраняет машиночитаемый итог: success не маскирует деградацию источников или медиа."""
+    reasons = []
+    sources = report.get("sources", [])
+    for source in sources:
+        if source.get("status") == "error":
+            reasons.append(f"источник {source['source']}: {source.get('error', 'ошибка')}")
+    if sources and all(not source.get("entries") for source in sources):
+        reasons.append("все ленты вернули ноль записей")
+    for pub in report.get("publications", []):
+        if pub.get("degraded"):
+            reasons.append(f"{pub['source']}: {pub['media_reason']}")
+    report["status"] = "degraded" if reasons else "success"
+    report["degraded_reasons"] = reasons
+    report["finished_at"] = time.time()
+    db.kv_set("last_cycle_report", json.dumps(report, ensure_ascii=False))
+    log.info("REPORT_JSON %s", json.dumps(report, ensure_ascii=False))
+    if reasons:
+        log.warning("Статус цикла: DEGRADED — %s", " | ".join(reasons))
+    else:
+        log.info("Статус цикла: SUCCESS")
+    return report
 
 
 def in_quiet_hours(cfg) -> bool:
@@ -86,9 +129,10 @@ def run_weather(cfg, db: DB, agents: Agents, tg: Telegram, mx) -> int:
 
 def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
     s, f = cfg["schedule"], cfg["filter"]
+    report = {"status": "success", "sources": [], "publications": [], "degraded_reasons": []}
 
     # 1. Сбор
-    collect(cfg, db)
+    collect(cfg, db, report=report)
 
     # 2. Анализ новых материалов пачками
     new = db.by_status("new", limit=400)
@@ -131,9 +175,10 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
     # 3. Публикация с учётом лимитов
     if in_quiet_hours(cfg):
         log.info("Тихие часы — публикация отложена")
-        return
+        return finish_cycle_report(db, report)
     if run_weather(cfg, db, agents, tg, mx):
-        return  # погодный пост вышел — новости в следующей проверке, чтобы не идти подряд
+        # Погодный пост вышел — новости в следующей проверке, чтобы не идти подряд.
+        return finish_cycle_report(db, report)
     day_ago = time.time() - 86400
     left_today = s["max_posts_per_day"] - db.published_count_since(day_ago)
     queue = sorted(db.by_status("approved", limit=1000), key=lambda x: (-(x["score"] or 0), -x["published"]))
@@ -191,14 +236,22 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
             log.info("Пост без ИИ (шаблон): %s", it["title"])
         try:
             media = cfg.get("media", {})
-            image = (art["image"] or it.get("image")) if media.get("photos", True) else None
+            photos_enabled = media.get("photos", True)
+            image = (art["image"] or it.get("image")) if photos_enabled else None
             video = art["video"] if media.get("videos", True) else None
             mid = tg.publish(post, image=image, video=video)
         except Exception as e:  # noqa: BLE001
             tg.alert(f"не удалось опубликовать «{it['title']}»: {e}")
             break  # проблема с каналом — не тратим токены, повторим в следующий раз
+        media_status, media_reason, media_degraded = assess_media(
+            image, video, photos_enabled, getattr(tg, "last_delivery", {}))
         db.update(it["id"], status="published", post=post, published_at=time.time(), message_id=mid,
-                  image=image)
+                  image=image, media_status=media_status, media_reason=media_reason)
+        report["publications"].append({
+            "source": urlsplit(it["url"]).netloc or it.get("source") or "unknown",
+            "title": it["title"], "media_status": media_status,
+            "media_reason": media_reason, "degraded": media_degraded,
+        })
         if mx is not None and mx.enabled:  # дублируем в MAX; сбой там не мешает Telegram
             try:
                 mx.publish(post, image=image)
@@ -211,6 +264,7 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
         log.info("Опубликовано: %s (score %.0f)", it["title"], it["score"])
 
     db.cleanup()
+    return finish_cycle_report(db, report)
 
 
 def main():
