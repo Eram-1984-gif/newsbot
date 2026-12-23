@@ -19,8 +19,9 @@ class DB:
         )
         self.conn.execute("CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT)")
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(items)")}
-        if "image" not in cols:  # обновление старой базы
-            self.conn.execute("ALTER TABLE items ADD COLUMN image TEXT")
+        for column in ("image", "media_status", "media_reason"):  # обновление старой базы
+            if column not in cols:
+                self.conn.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_items_status_published ON items(status, published DESC)")
         self.conn.execute(
