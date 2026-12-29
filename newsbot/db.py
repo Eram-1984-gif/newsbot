@@ -58,7 +58,8 @@ class DB:
             (since,))]
 
     def published_count_since(self, ts: float) -> int:
-        return self.conn.execute("SELECT COUNT(*) FROM items WHERE status='published' AND published_at>?", (ts,)).fetchone()[0]
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM items WHERE status='published' AND published_at>?", (ts,)).fetchone()[0]
 
     def last_published_at(self) -> float:
         r = self.conn.execute("SELECT MAX(published_at) FROM items WHERE status='published'").fetchone()[0]
