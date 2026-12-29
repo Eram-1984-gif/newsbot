@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from .agents import Agents
 from .collector import collect, fetch_article
 from .db import DB
+from .delivery import DeliveryUnknownError
 from .llm import ModelRefused
 from .publisher import Telegram
 from .publisher_max import Max
@@ -52,6 +53,7 @@ def finish_cycle_report(db: DB, report: dict):
     for pub in report.get("publications", []):
         if pub.get("degraded"):
             reasons.append(f"{pub['source']}: {pub['media_reason']}")
+    reasons.extend(report.get("errors", []))
     report["status"] = "degraded" if reasons else "success"
     report["degraded_reasons"] = reasons
     report["finished_at"] = time.time()
@@ -74,17 +76,19 @@ def in_quiet_hours(cfg) -> bool:
     return h >= start or h < end  # интервал через полночь, напр. [23, 7]
 
 
-def send_everywhere(tg, mx, text: str, image=None) -> int:
+def send_everywhere(tg, mx, text: str, image=None, report=None) -> int:
     mid = tg.publish(text, image=image)
     if mx is not None and mx.enabled:
         try:
             mx.publish(text, image=image)
         except Exception as e:  # noqa: BLE001
             log.warning("MAX: не удалось опубликовать: %s", e)
+            if report is not None:
+                report.setdefault("errors", []).append(f"MAX: {e}")
     return mid
 
 
-def run_weather(cfg, db: DB, agents: Agents, tg: Telegram, mx) -> int:
+def run_weather(cfg, db: DB, agents: Agents, tg: Telegram, mx, report=None) -> int:
     """Погодные посты по расписанию. Возвращает, сколько опубликовано."""
     w = cfg.get("weather", {})
     if not w.get("enabled", False):
@@ -96,14 +100,14 @@ def run_weather(cfg, db: DB, agents: Agents, tg: Telegram, mx) -> int:
         for slot in w.get("forecast_times", ["07:30", "19:00"]):
             if weather.due(slot, db, "forecast"):
                 evening = int(slot.split(":")[0]) >= 15
-                send_everywhere(tg, mx, weather.forecast_post(cities, evening, sig, db))
+                send_everywhere(tg, mx, weather.forecast_post(cities, evening, sig, db), report=report)
                 weather.mark(slot, db, "forecast")
                 log.info("Опубликован прогноз погоды (%s)", slot)
                 posted += 1
         if w.get("alerts", True):
             text = weather.alert_post(cities[0], db, sig)
             if text:
-                send_everywhere(tg, mx, text)
+                send_everywhere(tg, mx, text, report=report)
                 log.info("Опубликовано погодное предупреждение")
                 posted += 1
         for slot in w.get("world_digest_times", []):
@@ -114,7 +118,7 @@ def run_weather(cfg, db: DB, agents: Agents, tg: Telegram, mx) -> int:
                          and not db.kv_get(f"world_used:{x['id']}")]
                 text = weather.world_digest(items, agents, sig)
                 if text:
-                    send_everywhere(tg, mx, text)
+                    send_everywhere(tg, mx, text, report=report)
                     for x in items[:12]:
                         db.kv_set(f"world_used:{x['id']}", "1")
                         if x["status"] == "approved":  # не дублировать отдельными постами
@@ -123,13 +127,16 @@ def run_weather(cfg, db: DB, agents: Agents, tg: Telegram, mx) -> int:
                     posted += 1
     except Exception as e:  # noqa: BLE001
         log.warning("Погода: %s", e)
+        if report is not None:
+            report.setdefault("errors", []).append(f"погода: {e}")
         tg.alert(f"погода: {e}")
     return posted
 
 
 def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
     s, f = cfg["schedule"], cfg["filter"]
-    report = {"status": "success", "sources": [], "publications": [], "degraded_reasons": []}
+    report = {"status": "success", "sources": [], "publications": [],
+              "errors": [], "degraded_reasons": []}
 
     # 1. Сбор
     collect(cfg, db, report=report)
@@ -176,7 +183,7 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
     if in_quiet_hours(cfg):
         log.info("Тихие часы — публикация отложена")
         return finish_cycle_report(db, report)
-    if run_weather(cfg, db, agents, tg, mx):
+    if run_weather(cfg, db, agents, tg, mx, report=report):
         # Погодный пост вышел — новости в следующей проверке, чтобы не идти подряд.
         return finish_cycle_report(db, report)
     day_ago = time.time() - 86400
@@ -240,13 +247,24 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
             image = (art["image"] or it.get("image")) if photos_enabled else None
             video = art["video"] if media.get("videos", True) else None
             mid = tg.publish(post, image=image, video=video)
+        except DeliveryUnknownError as e:
+            # Telegram мог принять сообщение, но ответ потерян. Не возвращаем item
+            # в approved: иначе следующий цикл способен создать дубль.
+            reason = f"результат Telegram неизвестен; требуется сверка с каналом: {e}"
+            db.update(it["id"], status="delivery_unknown", reason=reason, post=post,
+                      image=image, media_status="unknown", media_reason=reason)
+            report["errors"].append(f"{it['title']}: {reason}")
+            tg.alert(f"публикация «{it['title']}» остановлена для защиты от дубля: {e}")
+            break
         except Exception as e:  # noqa: BLE001
+            report["errors"].append(f"Telegram: не удалось опубликовать «{it['title']}»: {e}")
             tg.alert(f"не удалось опубликовать «{it['title']}»: {e}")
             break  # проблема с каналом — не тратим токены, повторим в следующий раз
         media_status, media_reason, media_degraded = assess_media(
             image, video, photos_enabled, getattr(tg, "last_delivery", {}))
         db.update(it["id"], status="published", post=post, published_at=time.time(), message_id=mid,
-                  image=image, media_status=media_status, media_reason=media_reason)
+                  image=image, media_status=media_status, media_reason=media_reason,
+                  max_status="pending" if mx is not None and mx.enabled else "disabled")
         report["publications"].append({
             "source": urlsplit(it["url"]).netloc or it.get("source") or "unknown",
             "title": it["title"], "media_status": media_status,
@@ -254,9 +272,19 @@ def run_cycle(cfg, db: DB, agents: Agents, tg: Telegram, mx=None):
         })
         if mx is not None and mx.enabled:  # дублируем в MAX; сбой там не мешает Telegram
             try:
-                mx.publish(post, image=image)
+                max_mid = mx.publish(post, image=image)
+                db.update(it["id"], max_message_id=max_mid, max_status="published", max_reason="")
+                report["publications"][-1]["max_status"] = "published"
                 log.info("Продублировано в MAX")
+            except DeliveryUnknownError as e:
+                db.update(it["id"], max_status="unknown", max_reason=str(e)[:700])
+                report["publications"][-1]["max_status"] = "unknown"
+                report["errors"].append(f"MAX: результат «{it['title']}» неизвестен: {e}")
+                tg.alert(f"MAX: публикация «{it['title']}» требует сверки, автоматический повтор остановлен: {e}")
             except Exception as e:  # noqa: BLE001
+                db.update(it["id"], max_status="failed", max_reason=str(e)[:700])
+                report["publications"][-1]["max_status"] = "failed"
+                report["errors"].append(f"MAX: не удалось опубликовать «{it['title']}»: {e}")
                 log.warning("MAX: не удалось опубликовать: %s", e)
                 tg.alert(f"MAX: не удалось опубликовать «{it['title']}»: {e}")
         recent.insert(0, it["title"])

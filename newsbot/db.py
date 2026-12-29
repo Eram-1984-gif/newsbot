@@ -12,14 +12,15 @@ class DB:
                 id TEXT PRIMARY KEY,
                 url TEXT, title TEXT, summary TEXT, source TEXT,
                 published REAL, created REAL,
-                status TEXT,            -- new | rejected | approved | published | failed
+                status TEXT,            -- new | rejected | approved | published | failed | delivery_unknown
                 score REAL, reason TEXT,
                 post TEXT, published_at REAL, message_id INTEGER
             )"""
         )
         self.conn.execute("CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT)")
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(items)")}
-        for column in ("image", "media_status", "media_reason"):  # обновление старой базы
+        for column in ("image", "media_status", "media_reason",
+                       "max_message_id", "max_status", "max_reason"):  # обновление старой базы
             if column not in cols:
                 self.conn.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
         self.conn.execute(

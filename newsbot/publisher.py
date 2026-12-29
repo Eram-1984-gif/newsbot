@@ -2,11 +2,11 @@
 import logging
 import os
 import re
-import time
 
 import httpx
 
 from .collector import download_image
+from .delivery import DeliveryUnknownError, pause_before_retry, safe_transport_error
 
 log = logging.getLogger("publisher")
 API = "https://api.telegram.org/bot{token}/{method}"
@@ -30,31 +30,50 @@ class Telegram:
         self.http = httpx.Client(timeout=30)
         self.last_delivery = {"media": "text", "reason": ""}
 
-    def _call(self, method: str, **params):
+    def _request(self, method: str, params: dict, upload=None):
+        """429 и ошибки соединения повторяет; неизвестный исход запрещает слепой повтор."""
+        url = API.format(token=self.token, method=method)
         for attempt in range(4):
-            r = self.http.post(API.format(token=self.token, method=method), json=params)
-            data = r.json()
+            try:
+                if upload:
+                    field, blob, filename = upload
+                    r = self.http.post(url, data=params,
+                                       files={field: (filename, blob, "image/jpeg")})
+                else:
+                    r = self.http.post(url, json=params)
+            except httpx.RequestError as e:
+                if safe_transport_error(e):
+                    if attempt < 3:
+                        pause_before_retry(attempt)
+                        continue
+                    raise RuntimeError(
+                        f"Telegram {method}: соединение не установлено после 4 попыток: {e}") from e
+                raise DeliveryUnknownError(
+                    f"Telegram {method}: результат неизвестен после {type(e).__name__}: {e}") from e
+            try:
+                data = r.json()
+            except ValueError as e:
+                raise DeliveryUnknownError(
+                    f"Telegram {method}: HTTP {r.status_code}, но ответ не JSON; исход неизвестен") from e
             if data.get("ok"):
                 return data["result"]
-            if r.status_code == 429:  # слишком часто — ждём, сколько просит Telegram
-                time.sleep(data.get("parameters", {}).get("retry_after", 5) + 1)
+            description = data.get("description") or r.text[:300]
+            if r.status_code == 429 and attempt < 3:
+                pause_before_retry(
+                    attempt, data.get("parameters", {}).get("retry_after", 5))
                 continue
-            raise RuntimeError(f"Telegram {method}: {data.get('description')}")
+            if r.status_code >= 500:
+                raise DeliveryUnknownError(
+                    f"Telegram {method}: HTTP {r.status_code}; исход запроса неизвестен: {description}")
+            raise RuntimeError(f"Telegram {method}: {description}")
         raise RuntimeError(f"Telegram {method}: превышено число попыток")
 
+    def _call(self, method: str, **params):
+        return self._request(method, params)
+
     def _call_upload(self, method: str, params: dict, field: str, blob: bytes, filename: str):
-        """То же, что _call, но с файлом (multipart): Telegram получает фото, ничего не качая сам."""
-        for attempt in range(4):
-            r = self.http.post(API.format(token=self.token, method=method),
-                               data=params, files={field: (filename, blob, "image/jpeg")})
-            data = r.json()
-            if data.get("ok"):
-                return data["result"]
-            if r.status_code == 429:
-                time.sleep(data.get("parameters", {}).get("retry_after", 5) + 1)
-                continue
-            raise RuntimeError(f"Telegram {method}: {data.get('description')}")
-        raise RuntimeError(f"Telegram {method}: превышено число попыток")
+        """Multipart-вариант с той же защитой от неизвестного результата."""
+        return self._request(method, params, upload=(field, blob, filename))
 
     def _send_text(self, text: str, preview_url: str | None = None, reply_to: int | None = None) -> int:
         params = {"chat_id": self.channel, "text": text, "parse_mode": "HTML"}
@@ -65,6 +84,8 @@ class Telegram:
             params["reply_parameters"] = {"message_id": reply_to}
         try:
             return self._call("sendMessage", **params)["message_id"]
+        except DeliveryUnknownError:
+            raise
         except RuntimeError as e:
             if "parse entities" not in str(e):
                 raise
@@ -80,6 +101,8 @@ class Telegram:
             params["parse_mode"] = "HTML"
         try:
             return self._call("sendPhoto", photo=image, **params)["message_id"]
+        except DeliveryUnknownError:
+            raise
         except RuntimeError as e:
             if "Forbidden" in str(e) or "chat not found" in str(e):
                 raise
@@ -89,6 +112,8 @@ class Telegram:
             return None
         try:
             return self._call_upload("sendPhoto", params, "photo", blob, "photo.jpg")["message_id"]
+        except DeliveryUnknownError:
+            raise
         except RuntimeError as e:
             if "Forbidden" in str(e) or "chat not found" in str(e):
                 raise
@@ -106,6 +131,8 @@ class Telegram:
                                      caption=text, parse_mode="HTML")
                     self.last_delivery = {"media": "video", "reason": ""}
                     return msg["message_id"]
+                except DeliveryUnknownError:
+                    raise
                 except RuntimeError as e:
                     if "Forbidden" in str(e) or "chat not found" in str(e):
                         raise
@@ -131,6 +158,8 @@ class Telegram:
                 self.last_delivery = {"media": "photo", "reason": ""}
                 try:
                     self._send_text(text, reply_to=mid)
+                except DeliveryUnknownError:
+                    raise
                 except RuntimeError as e:
                     log.warning("Полный текст не ушёл ответом на фото (%s), шлю отдельно", e)
                     self._send_text(text)

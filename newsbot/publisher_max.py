@@ -5,9 +5,10 @@
 import logging
 import os
 import re
-import time
 
 import httpx
+
+from .delivery import DeliveryUnknownError, pause_before_retry, safe_transport_error
 
 
 log = logging.getLogger("max")
@@ -31,13 +32,28 @@ class Max:
 
     def _send(self, body: dict):
         for attempt in range(4):
-            r = self.http.post("/messages", params={"chat_id": self.chat_id}, json=body)
-            if r.status_code == 429:
-                time.sleep(3 * (attempt + 1))
+            try:
+                r = self.http.post("/messages", params={"chat_id": self.chat_id}, json=body)
+            except httpx.RequestError as e:
+                if safe_transport_error(e):
+                    if attempt < 3:
+                        pause_before_retry(attempt)
+                        continue
+                    raise RuntimeError(f"MAX: соединение не установлено после 4 попыток: {e}") from e
+                raise DeliveryUnknownError(
+                    f"MAX: результат неизвестен после {type(e).__name__}: {e}") from e
+            if r.status_code == 429 and attempt < 3:
+                pause_before_retry(attempt)
                 continue
+            if r.status_code >= 500:
+                raise DeliveryUnknownError(
+                    f"MAX {r.status_code}: исход запроса неизвестен: {r.text[:300]}")
             if r.status_code >= 400:
                 raise RuntimeError(f"MAX {r.status_code}: {r.text[:300]}")
-            data = r.json()
+            try:
+                data = r.json()
+            except ValueError as e:
+                raise DeliveryUnknownError("MAX: ответ не JSON, исход запроса неизвестен") from e
             return (data.get("message") or {}).get("body", {}).get("mid")
         raise RuntimeError("MAX: превышено число попыток")
 
@@ -46,6 +62,8 @@ class Max:
         if image:
             try:
                 return self._send({**body, "attachments": [{"type": "image", "payload": {"url": image}}]})
+            except DeliveryUnknownError:
+                raise
             except RuntimeError as e:
                 log.warning("MAX: фото не прошло (%s), отправляю текстом", e)
         return self._send(body)

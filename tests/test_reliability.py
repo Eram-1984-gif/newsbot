@@ -9,6 +9,9 @@ import newsbot.main as main_module
 from newsbot.agents import Agents
 from newsbot.db import DB
 from newsbot.llm import GigaChat, _ssl_context
+from newsbot.delivery import DeliveryUnknownError
+from newsbot.publisher import Telegram
+from newsbot.publisher_max import Max
 
 
 def test_missing_certificate_fails_closed(monkeypatch, tmp_path):
@@ -111,3 +114,84 @@ def test_db_indexes_and_periodic_vacuum(tmp_path):
     assert {"idx_items_status_published", "idx_items_published_at", "idx_items_created"} <= indexes
     db.cleanup()
     assert float(db.kv_get("last_vacuum")) <= time.time()
+
+
+def bare_telegram_http():
+    tg = Telegram.__new__(Telegram)
+    tg.token = "test-token"
+    tg.channel = "@channel"
+    tg.admin = None
+    tg.http = Mock()
+    return tg
+
+
+def telegram_response(status=200, body=None):
+    return httpx.Response(
+        status,
+        json=body if body is not None else {"ok": True, "result": {"message_id": 10}},
+        request=httpx.Request("POST", "https://api.telegram.org/test"),
+    )
+
+
+def test_telegram_retries_connection_failure_with_backoff(monkeypatch):
+    tg = bare_telegram_http()
+    tg.http.post.side_effect = [
+        httpx.ConnectError("offline"), telegram_response(),
+    ]
+    sleeps = []
+    monkeypatch.setattr("newsbot.delivery.time.sleep", sleeps.append)
+    monkeypatch.setattr("newsbot.delivery.random.uniform", lambda a, b: 0)
+
+    assert tg._call("sendMessage", text="test") == {"message_id": 10}
+    assert tg.http.post.call_count == 2
+    assert sleeps == [1]
+
+
+def test_telegram_read_timeout_is_unknown_and_is_not_retried(monkeypatch):
+    tg = bare_telegram_http()
+    tg.http.post.side_effect = httpx.ReadTimeout("response lost")
+    sleeps = []
+    monkeypatch.setattr("newsbot.delivery.time.sleep", sleeps.append)
+
+    with pytest.raises(DeliveryUnknownError, match="результат неизвестен"):
+        tg._call("sendMessage", text="test")
+    assert tg.http.post.call_count == 1
+    assert sleeps == []
+
+
+def test_telegram_429_uses_retry_after(monkeypatch):
+    tg = bare_telegram_http()
+    tg.http.post.side_effect = [
+        telegram_response(429, {"ok": False, "parameters": {"retry_after": 3}}),
+        telegram_response(),
+    ]
+    sleeps = []
+    monkeypatch.setattr("newsbot.delivery.time.sleep", sleeps.append)
+
+    assert tg._call("sendMessage", text="test")["message_id"] == 10
+    assert sleeps == [4]
+
+
+def test_unknown_video_result_never_falls_back_to_another_post():
+    tg = bare_telegram_http()
+    tg._call = Mock(side_effect=DeliveryUnknownError("response lost"))
+    tg._send_text = Mock()
+
+    with pytest.raises(DeliveryUnknownError):
+        tg.publish("Новость", video="https://cdn.example/video.mp4")
+    tg._send_text.assert_not_called()
+
+
+def test_max_unknown_photo_result_never_sends_text_copy():
+    mx = Max.__new__(Max)
+    mx._send = Mock(side_effect=DeliveryUnknownError("response lost"))
+
+    with pytest.raises(DeliveryUnknownError):
+        mx.publish("Новость", image="https://cdn.example/photo.jpg")
+    assert mx._send.call_count == 1
+
+
+def test_db_has_independent_max_delivery_columns(tmp_path):
+    db = DB(str(tmp_path / "delivery.db"))
+    columns = {row[1] for row in db.conn.execute("PRAGMA table_info(items)")}
+    assert {"max_message_id", "max_status", "max_reason"} <= columns
