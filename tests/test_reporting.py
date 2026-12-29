@@ -8,7 +8,8 @@ from unittest.mock import Mock
 from newsbot import collector, publisher
 from newsbot.collector import collect
 from newsbot.db import DB
-from newsbot.main import assess_media, finish_cycle_report
+from newsbot.main import assess_media, finish_cycle_report, run_cycle
+from newsbot.delivery import DeliveryUnknownError
 from newsbot.publisher import Telegram
 
 
@@ -184,4 +185,62 @@ def test_db_adds_media_columns_to_legacy_database(tmp_path):
 
     db = DB(str(path))
     columns = {row[1] for row in db.conn.execute("PRAGMA table_info(items)")}
-    assert {"image", "media_status", "media_reason"} <= columns
+    assert {"image", "media_status", "media_reason",
+            "max_message_id", "max_status", "max_reason"} <= columns
+
+
+def test_operational_errors_are_included_in_final_report(tmp_path):
+    db = DB(str(tmp_path / "errors.db"))
+    report = {"sources": [], "publications": [], "errors": ["погода: timeout"]}
+
+    result = finish_cycle_report(db, report)
+
+    assert result["status"] == "degraded"
+    assert result["degraded_reasons"] == ["погода: timeout"]
+
+
+def test_unknown_telegram_result_leaves_approved_queue_without_item(monkeypatch, tmp_path):
+    db = DB(str(tmp_path / "unknown.db"))
+    item = {
+        "id": "item-1", "url": "https://example.com/news", "title": "Важная новость",
+        "summary": "Кратко", "source": "example", "published": time.time(),
+        "image": None,
+    }
+    db.add(item)
+    db.update(item["id"], status="approved", reason="шаблон", score=9)
+    cfg = {
+        "schedule": {"quiet_hours": [0, 0], "timezone": "Europe/Moscow",
+                     "max_posts_per_day": 5, "max_posts_per_run": 1,
+                     "min_minutes_between_posts": 0},
+        "filter": {"min_score": 5, "max_age_hours": 24},
+        "refusals": {"mode": "template"},
+        "channel": {"signature": ""},
+        "media": {"photos": True, "videos": True},
+        "weather": {"enabled": False},
+    }
+
+    class UnknownTelegram:
+        last_delivery = {"media": "text", "reason": ""}
+
+        def publish(self, *args, **kwargs):
+            raise DeliveryUnknownError("ответ потерян")
+
+        def alert(self, text):
+            pass
+
+    monkeypatch.setattr("newsbot.main.collect", lambda *args, **kwargs: None)
+    monkeypatch.setattr("newsbot.main.fetch_article", lambda *args, **kwargs: {
+        "url": item["url"], "text": "Текст источника", "image": None, "video": None,
+    })
+    monkeypatch.setattr("newsbot.main.template.rubric", lambda title: True)
+    monkeypatch.setattr("newsbot.main.template.is_repeat", lambda *args: False)
+    monkeypatch.setattr("newsbot.main.template.build_post", lambda *args, **kwargs: "Пост")
+
+    report = run_cycle(cfg, db, object(), UnknownTelegram())
+
+    saved = db.by_status("delivery_unknown")[0]
+    assert saved["id"] == item["id"]
+    assert "сверка" in saved["reason"]
+    assert db.by_status("approved") == []
+    assert report["status"] == "degraded"
+    assert "ответ потерян" in report["degraded_reasons"][0]
