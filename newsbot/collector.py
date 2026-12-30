@@ -85,7 +85,13 @@ def _strip_junk(text: str) -> str:
 
 
 def _good_image(url) -> bool:
-    return bool(url) and url.startswith("http") and not any(b in url.lower() for b in BAD_IMG)
+    if not url or not url.startswith("http"):
+        return False
+    # У Коммерсанта нулевой ID изображения в SocialPics означает общую
+    # заставку издания, а не фото статьи. Ненулевой ID сохраняет настоящее фото.
+    if re.search(r"https?://[^/]*kommersant\.ru/SocialPics/\d+_49_0_", url, re.I):
+        return False
+    return not any(b in url.lower() for b in BAD_IMG)
 
 
 def _entry_image(e) -> str | None:
